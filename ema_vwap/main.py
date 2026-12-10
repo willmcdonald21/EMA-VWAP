@@ -1,0 +1,300 @@
+"""Entry point.
+
+    python -m ema_vwap.main                     watch live, post signals to Discord
+    python -m ema_vwap.main --no-post           watch live, print signals only
+    python -m ema_vwap.main --check             validate config, Gateway, data and webhook
+    python -m ema_vwap.main --replay 2026-12-09 print that day's crosses on bar closes
+
+Signal only: nothing here can place an order.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+from ema_vwap import config as config_module
+from ema_vwap import notifier
+from ema_vwap.config import Settings
+from ema_vwap.feed import BarFeed, FeedError
+from ema_vwap.indicators import Bar
+from ema_vwap.market_hours import describe, is_market_open, now_et
+from ema_vwap.signals import CrossDetector, Signal, crosses_at_close, latest_reading, read_bars
+from ema_vwap.webhook import WebhookError, WebhookNotifier, redact
+
+logger = logging.getLogger("ema_vwap")
+
+
+def setup_logging(settings: Settings) -> None:
+    log_file = Path(settings.logging.file)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    root = logging.getLogger()
+    root.setLevel(settings.logging.level.upper())
+    for handler in (logging.StreamHandler(sys.stdout), logging.FileHandler(log_file, encoding="utf-8")):
+        handler.setFormatter(formatter)
+        root.addHandler(handler)
+
+
+class Watcher:
+    """Turns bar updates into signals and keeps an eye on the feed."""
+
+    def __init__(self, settings: Settings, poster: WebhookNotifier | None):
+        self.settings = settings
+        self.strategy = settings.strategy
+        self.poster = poster
+        self.detector = CrossDetector(
+            self.strategy.symbol, min_seconds_between=self.strategy.min_seconds_between_signals
+        )
+        self.last_update: datetime | None = None
+        self.stale_reported = False
+        self._tasks: set[asyncio.Task] = set()
+
+    # --- output -------------------------------------------------------------
+
+    def send(self, note: notifier.Notification) -> None:
+        """Log it, then post it without blocking the bar handler."""
+        logger.info("%s", note.to_text())
+        if self.poster is None:
+            print(note.to_text(), flush=True)
+            return
+        task = asyncio.get_running_loop().create_task(self.poster.post(note))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def problem(self, title: str, detail: str) -> None:
+        self.send(notifier.warning(title, detail, ping=is_market_open()))
+
+    # --- bars ---------------------------------------------------------------
+
+    def reading(self, bars: list[Bar], at: datetime):
+        return latest_reading(
+            bars,
+            ema_length=self.strategy.ema_length,
+            bar_minutes=self.strategy.bar_minutes,
+            vwap_source=self.strategy.vwap_source,
+            at=at,
+        )
+
+    def on_bars(self, bars: list[Bar], new_bar: bool = False) -> Signal | None:
+        now = now_et()
+        self.last_update = now
+        if self.stale_reported:
+            self.stale_reported = False
+            self.send(notifier.recovered("Bars flowing again"))
+
+        reading = self.reading(bars, now)
+        if reading is None:
+            return None
+        signal = self.detector.update(reading, intrabar=now < reading.bar_end)
+        if signal is None:
+            return None
+        if not is_market_open(now):
+            # Extended-hours bars still move the detector, so the side is
+            # right at the open, but only regular-hours crosses are signals.
+            logger.info("cross outside regular hours ignored: %s", signal)
+            return None
+        logger.info(
+            "SIGNAL %s %s price=%.2f ema=%.4f vwap=%.4f intrabar=%s",
+            signal.direction, signal.symbol, reading.price, reading.ema, reading.vwap,
+            signal.intrabar,
+        )
+        self.send(
+            notifier.signal_card(
+                signal, ema_length=self.strategy.ema_length, bar_minutes=self.strategy.bar_minutes
+            )
+        )
+        return signal
+
+    async def watch_staleness(self) -> None:
+        limit = self.settings.feed.stale_seconds
+        while True:
+            await asyncio.sleep(5)
+            now = now_et()
+            if (
+                is_market_open(now)
+                and self.last_update is not None
+                and not self.stale_reported
+                and (now - self.last_update).total_seconds() > limit
+            ):
+                self.stale_reported = True
+                self.problem(
+                    "Bars have stopped",
+                    f"No {self.strategy.symbol} bar update for over {limit:.0f}s in market "
+                    "hours. No signals can fire until they resume.",
+                )
+
+
+async def run(settings: Settings, *, post: bool) -> None:
+    poster: WebhookNotifier | None = None
+    if post:
+        if not settings.signals_webhook_url:
+            raise SystemExit("SIGNALS_WEBHOOK_URL is not set in .env (or run with --no-post)")
+        poster = WebhookNotifier(settings.signals_webhook_url, owner_user_id=settings.owner_user_id)
+        await poster.validate()
+        logger.info("posting signals to %s", redact(settings.signals_webhook_url))
+
+    watcher = Watcher(settings, poster)
+    feed = BarFeed(settings.broker, settings.strategy, on_problem=watcher.problem)
+    staleness = asyncio.create_task(watcher.watch_staleness())
+    started = False
+    failing: str | None = None
+
+    try:
+        while True:
+            try:
+                await feed.connect()
+                disconnected = asyncio.Event()
+                feed.on_disconnect(disconnected.set)
+                bars = await feed.subscribe(watcher.on_bars)
+                # The first reading only sets the side. After a reconnect the
+                # side is already known, so a cross missed while down fires now.
+                watcher.on_bars(bars)
+                if not started:
+                    started = True
+                    watcher.send(
+                        notifier.startup(
+                            describe=settings.strategy.describe(),
+                            session=describe(),
+                            reading=watcher.reading(bars, now_et()),
+                        )
+                    )
+                elif failing is not None:
+                    watcher.send(notifier.recovered("Feed reconnected"))
+                failing = None
+                await disconnected.wait()
+                failing = "disconnected"
+                watcher.problem(
+                    "Feed disconnected",
+                    "Lost the IB Gateway connection. No signals until it reconnects; retrying.",
+                )
+            except FeedError as exc:
+                logger.error("%s", exc)
+                if failing != str(exc):
+                    failing = str(exc)
+                    watcher.problem("Feed down", str(exc))
+            finally:
+                await feed.disconnect()
+            wait = settings.feed.reconnect_seconds if is_market_open() else 300
+            await asyncio.sleep(wait)
+    finally:
+        staleness.cancel()
+        if poster is not None:
+            await poster.post(notifier.warning("EMA/VWAP watcher offline", "Stopped. No signals until it is restarted."))
+            await poster.close()
+
+
+async def check(settings: Settings) -> int:
+    print(settings.strategy.describe())
+    print(f"IB {settings.broker.host}:{settings.broker.port} client {settings.broker.client_id}")
+    print(f"session: {describe()}")
+    ok = True
+
+    if settings.signals_webhook_url:
+        poster = WebhookNotifier(settings.signals_webhook_url)
+        try:
+            data = await poster.validate()
+            print(f"webhook ok: {data.get('name')!r} -> channel {data.get('channel_id')}")
+        except WebhookError as exc:
+            print(f"webhook FAILED: {exc}")
+            ok = False
+        finally:
+            await poster.close()
+    else:
+        print("webhook: SIGNALS_WEBHOOK_URL not set (only --no-post will run)")
+
+    feed = BarFeed(settings.broker, settings.strategy)
+    try:
+        await feed.connect()
+        bars = await feed.subscribe(lambda bars, new: None)
+        reading = latest_reading(
+            bars,
+            ema_length=settings.strategy.ema_length,
+            bar_minutes=settings.strategy.bar_minutes,
+            vwap_source=settings.strategy.vwap_source,
+            at=now_et(),
+        )
+        print(f"bars: {len(bars)}, last starts {bars[-1].start:%Y-%m-%d %H:%M} ET")
+        if reading is not None:
+            print(f"now: price {reading.price:.2f}  EMA {reading.ema:.4f}  VWAP {reading.vwap:.4f}")
+    except FeedError as exc:
+        print(f"feed FAILED: {exc}")
+        ok = False
+    finally:
+        await feed.disconnect()
+    return 0 if ok else 1
+
+
+async def replay(settings: Settings, day: date, *, every_bar: bool) -> int:
+    strategy = settings.strategy
+    feed = BarFeed(settings.broker, strategy)
+    try:
+        await feed.connect()
+        bars = await feed.history_through(day)
+    except FeedError as exc:
+        print(f"feed FAILED: {exc}")
+        return 1
+    finally:
+        await feed.disconnect()
+
+    kwargs = dict(
+        ema_length=strategy.ema_length,
+        bar_minutes=strategy.bar_minutes,
+        vwap_source=strategy.vwap_source,
+    )
+    print(f"{strategy.describe()} · {day} · judged on bar closes")
+    if every_bar:
+        print(f"{'bar':>5}  {'close':>8}  {'EMA':>9}  {'VWAP':>9}")
+        for reading in read_bars(bars, **kwargs):
+            if reading is not None and reading.bar_start.date() == day:
+                print(
+                    f"{reading.bar_start:%H:%M}  {reading.price:8.2f}  "
+                    f"{reading.ema:9.4f}  {reading.vwap:9.4f}"
+                )
+        print()
+
+    signals = [
+        s for s in crosses_at_close(bars, symbol=strategy.symbol, **kwargs)
+        if s.reading.bar_start.date() == day
+    ]
+    if not signals:
+        print("no crosses")
+    for s in signals:
+        r = s.reading
+        print(
+            f"{r.bar_start:%H:%M} bar  {s.direction:<5}  close {r.price:.2f}  "
+            f"EMA {r.ema:.4f}  VWAP {r.vwap:.4f}"
+        )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="ema_vwap", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--config", default="config.yaml")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="validate setup and exit")
+    mode.add_argument("--replay", metavar="YYYY-MM-DD", help="print a past day's crosses")
+    parser.add_argument("--bars", action="store_true", help="with --replay: print every bar")
+    parser.add_argument("--no-post", action="store_true", help="print signals instead of posting")
+    args = parser.parse_args(argv)
+
+    settings = config_module.load(args.config)
+    setup_logging(settings)
+
+    if args.check:
+        return asyncio.run(check(settings))
+    if args.replay:
+        return asyncio.run(replay(settings, date.fromisoformat(args.replay), every_bar=args.bars))
+    try:
+        asyncio.run(run(settings, post=not args.no_post))
+    except KeyboardInterrupt:
+        logger.info("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
