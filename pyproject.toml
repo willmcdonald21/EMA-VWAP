@@ -1,0 +1,23 @@
+[project]
+name = "ema-vwap"
+version = "0.1.0"
+description = "EMA(9) / session-VWAP cross signals for SPY options, posted to Discord"
+requires-python = ">=3.11"
+dependencies = [
+    "ib_async>=2.0",
+    "aiohttp",
+    "pydantic>=2",
+    "python-dotenv",
+    "pyyaml",
+    "exchange_calendars",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["ema_vwap*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

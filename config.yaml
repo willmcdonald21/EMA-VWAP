@@ -1,0 +1,27 @@
+# Tunables. Secrets (the webhook URL, your Discord user id) live in .env.
+
+strategy:
+  symbol: SPY
+  bar_minutes: 3            # 3-minute candles
+  ema_length: 9             # EMA(9) on close
+  vwap_source: ohlc4        # VWAP source (O+H+L+C)/4, anchor = session, offset 0
+  rth_only: true            # session starts 09:30 ET, like a TradingView chart with extended hours off
+  history_days: 3           # days loaded to warm the EMA up (it runs across days)
+  # Signals are intrabar: they fire the moment the live EMA crosses the live
+  # VWAP. 0 = every cross is posted, whipsaw included. Set e.g. 60 to hold a
+  # cross back within 60s of the last signal (it still fires if it holds).
+  min_seconds_between_signals: 0
+
+broker:
+  host: 127.0.0.1
+  port: 4002                # IB Gateway (paper login is fine: this bot only reads bars)
+  client_id: 13             # warrior_bot 11, options-scanner 12, its scripts 111/161, probe 19
+  market_data_type: 1       # 1 live; 3 delayed (15 min late, for testing the wiring only)
+
+feed:
+  stale_seconds: 60         # no bar update this long in market hours -> warning card
+  reconnect_seconds: 30
+
+logging:
+  level: INFO
+  file: logs/ema_vwap.log
