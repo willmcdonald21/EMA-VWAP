@@ -49,7 +49,9 @@ Price      EMA        VWAP       Time
   on, so a restart mid-day doesn't announce an old cross.
 - **Touching VWAP is not a cross.** An exact tie keeps the previous side.
 
-The bot also posts when it starts (with the current side), when it stops, and
+Signal cards go to the signals channel and nothing else does. To a separate
+updates channel (`UPDATES_WEBHOOK_URL`) the bot posts when it starts (with the
+current side), when it stops, and
 when the feed has a problem: Gateway disconnected, no bars for 60s in market
 hours, or no market-data permission. A silent feed would look exactly like a day
 with no crosses. With `OWNER_USER_ID` set, problems during market hours ping you.
@@ -61,7 +63,7 @@ Runs next to IB Gateway, the same as options-scanner. It only reads bars.
 ```bash
 python3.11 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
-cp .env.example .env      # SIGNALS_WEBHOOK_URL, optional OWNER_USER_ID
+cp .env.example .env      # SIGNALS_WEBHOOK_URL, UPDATES_WEBHOOK_URL, optional OWNER_USER_ID
 ```
 
 - **Client id 13.** IDs already in use: warrior_bot 11, options-scanner 12, its scripts 111/161, the probe 19.

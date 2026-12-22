@@ -118,7 +118,8 @@ class Settings(BaseModel):
     logging: LoggingConfig = LoggingConfig()
 
     # From .env only.
-    signals_webhook_url: str = ""
+    signals_webhook_url: str = ""   # CALLS/PUTS cards only
+    updates_webhook_url: str = ""   # startup, shutdown and feed health
     owner_user_id: int | None = None
 
 
@@ -129,7 +130,7 @@ def load(path: str | Path = "config.yaml", env_file: str | Path = ".env") -> Set
     path = Path(path)
     if path.exists():
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    for secret in ("signals_webhook_url", "owner_user_id"):
+    for secret in ("signals_webhook_url", "updates_webhook_url", "owner_user_id"):
         if secret in data:
             raise ValueError(f"{secret} belongs in .env, not {path}")
 
@@ -137,5 +138,6 @@ def load(path: str | Path = "config.yaml", env_file: str | Path = ".env") -> Set
     return Settings(
         **data,
         signals_webhook_url=os.environ.get("SIGNALS_WEBHOOK_URL", "").strip(),
+        updates_webhook_url=os.environ.get("UPDATES_WEBHOOK_URL", "").strip(),
         owner_user_id=int(owner) if owner else None,
     )

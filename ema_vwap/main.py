@@ -41,12 +41,22 @@ def setup_logging(settings: Settings) -> None:
 
 
 class Watcher:
-    """Turns bar updates into signals and keeps an eye on the feed."""
+    """Turns bar updates into signals and keeps an eye on the feed.
 
-    def __init__(self, settings: Settings, poster: WebhookNotifier | None):
+    Two channels: CALLS/PUTS cards go to the signals webhook and nothing else
+    does. Startup, shutdown and feed-health notes go to the updates webhook.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        signals: WebhookNotifier | None,
+        updates: WebhookNotifier | None = None,
+    ):
         self.settings = settings
         self.strategy = settings.strategy
-        self.poster = poster
+        self.signals = signals
+        self.updates = updates
         self.detector = CrossDetector(
             self.strategy.symbol, min_seconds_between=self.strategy.min_seconds_between_signals
         )
@@ -57,12 +67,19 @@ class Watcher:
     # --- output -------------------------------------------------------------
 
     def send(self, note: notifier.Notification) -> None:
+        """A status note: to the updates channel, never the signals channel."""
+        self._post(self.updates, note)
+
+    def send_signal(self, note: notifier.Notification) -> None:
+        self._post(self.signals, note)
+
+    def _post(self, poster: WebhookNotifier | None, note: notifier.Notification) -> None:
         """Log it, then post it without blocking the bar handler."""
         logger.info("%s", note.to_text())
-        if self.poster is None:
+        if poster is None:
             print(note.to_text(), flush=True)
             return
-        task = asyncio.get_running_loop().create_task(self.poster.post(note))
+        task = asyncio.get_running_loop().create_task(poster.post(note))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
@@ -103,7 +120,7 @@ class Watcher:
             signal.direction, signal.symbol, reading.price, reading.ema, reading.vwap,
             signal.intrabar,
         )
-        self.send(
+        self.send_signal(
             notifier.signal_card(
                 signal, ema_length=self.strategy.ema_length, bar_minutes=self.strategy.bar_minutes
             )
@@ -130,15 +147,24 @@ class Watcher:
 
 
 async def run(settings: Settings, *, post: bool) -> None:
-    poster: WebhookNotifier | None = None
+    signals: WebhookNotifier | None = None
+    updates: WebhookNotifier | None = None
     if post:
         if not settings.signals_webhook_url:
             raise SystemExit("SIGNALS_WEBHOOK_URL is not set in .env (or run with --no-post)")
-        poster = WebhookNotifier(settings.signals_webhook_url, owner_user_id=settings.owner_user_id)
-        await poster.validate()
+        signals = WebhookNotifier(settings.signals_webhook_url)
+        await signals.validate()
         logger.info("posting signals to %s", redact(settings.signals_webhook_url))
+        if settings.updates_webhook_url:
+            updates = WebhookNotifier(
+                settings.updates_webhook_url, owner_user_id=settings.owner_user_id
+            )
+            await updates.validate()
+            logger.info("posting status updates to %s", redact(settings.updates_webhook_url))
+        else:
+            logger.warning("UPDATES_WEBHOOK_URL is not set: status updates are only logged")
 
-    watcher = Watcher(settings, poster)
+    watcher = Watcher(settings, signals, updates)
     feed = BarFeed(settings.broker, settings.strategy, on_problem=watcher.problem)
     staleness = asyncio.create_task(watcher.watch_staleness())
     started = False
@@ -183,9 +209,11 @@ async def run(settings: Settings, *, post: bool) -> None:
             await asyncio.sleep(wait)
     finally:
         staleness.cancel()
-        if poster is not None:
-            await poster.post(notifier.warning("EMA/VWAP watcher offline", "Stopped. No signals until it is restarted."))
-            await poster.close()
+        if updates is not None:
+            await updates.post(notifier.warning("EMA/VWAP watcher offline", "Stopped. No signals until it is restarted."))
+        for poster in (signals, updates):
+            if poster is not None:
+                await poster.close()
 
 
 async def check(settings: Settings) -> int:
@@ -194,18 +222,22 @@ async def check(settings: Settings) -> int:
     print(f"session: {describe()}")
     ok = True
 
-    if settings.signals_webhook_url:
-        poster = WebhookNotifier(settings.signals_webhook_url)
+    for env_name, url, missing in (
+        ("SIGNALS_WEBHOOK_URL", settings.signals_webhook_url, "only --no-post will run"),
+        ("UPDATES_WEBHOOK_URL", settings.updates_webhook_url, "status updates only logged"),
+    ):
+        if not url:
+            print(f"{env_name}: not set ({missing})")
+            continue
+        poster = WebhookNotifier(url)
         try:
             data = await poster.validate()
-            print(f"webhook ok: {data.get('name')!r} -> channel {data.get('channel_id')}")
+            print(f"{env_name} ok: {data.get('name')!r} -> channel {data.get('channel_id')}")
         except WebhookError as exc:
-            print(f"webhook FAILED: {exc}")
+            print(f"{env_name} FAILED: {exc}")
             ok = False
         finally:
             await poster.close()
-    else:
-        print("webhook: SIGNALS_WEBHOOK_URL not set (only --no-post will run)")
 
     feed = BarFeed(settings.broker, settings.strategy)
     try:
