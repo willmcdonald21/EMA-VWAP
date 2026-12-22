@@ -1,4 +1,5 @@
-"""Only CALLS/PUTS cards reach the signals channel; status notes go to updates."""
+"""Only CALLS/PUTS cards reach the signals channel; status notes go to critical,
+as compact cards."""
 
 import asyncio
 from datetime import timedelta
@@ -20,12 +21,12 @@ class FakePoster:
 
 
 def test_status_notes_skip_the_signals_channel():
-    signals, updates = FakePoster(), FakePoster()
+    signals, critical = FakePoster(), FakePoster()
     reading = Reading(at=OPEN + timedelta(seconds=5), bar_start=OPEN,
                       bar_end=OPEN + timedelta(minutes=3), price=601.0, ema=600.9, vwap=601.1)
 
     async def scenario():
-        watcher = Watcher(Settings(), signals, updates)
+        watcher = Watcher(Settings(), signals, critical)
         watcher.problem("Feed disconnected", "Lost the IB Gateway connection.")
         watcher.problem("Bars have stopped", "No bar update.")
         watcher.send(notifier.recovered("Feed reconnected"))
@@ -35,4 +36,11 @@ def test_status_notes_skip_the_signals_channel():
 
     asyncio.run(scenario())
     assert signals.titles == ["PUTS — SPY"]
-    assert updates.titles == ["Feed disconnected", "Bars have stopped", "Feed reconnected"]
+    assert critical.titles == ["Feed disconnected", "Bars have stopped", "Feed reconnected"]
+
+
+def test_status_cards_are_compact_and_signal_cards_are_not():
+    embed = notifier.warning("Feed disconnected", "Lost the IB Gateway connection.").to_webhook_embed()
+    assert set(embed) == {"title", "color", "description"}
+    assert notifier.recovered("Bars flowing again").compact
+    assert notifier.startup(describe="SPY", session="open", reading=None).compact

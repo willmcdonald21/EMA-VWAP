@@ -39,6 +39,9 @@ class Notification:
     description: str = ""
     fields: list[tuple[str, str, bool]] = field(default_factory=list)
     ping: bool = False
+    # A one-glance status notice: title and description, the fields folded
+    # into one line, no footer. Used for everything but signal cards.
+    compact: bool = False
 
     def add(self, name: str, value: object, inline: bool = True) -> "Notification":
         self.fields.append((name, str(value), inline))
@@ -49,6 +52,13 @@ class Notification:
         return self.ping
 
     def to_webhook_embed(self) -> dict:
+        if self.compact:
+            folded = " · ".join(f"{name}: {value}" for name, value, _ in self.fields)
+            embed = {"title": self.title, "color": self.level.color}
+            description = "\n".join(part for part in (self.description, folded) if part)
+            if description:
+                embed["description"] = description
+            return embed
         embed: dict = {
             "title": self.title,
             "color": self.level.color,
@@ -104,7 +114,8 @@ def signal_card(signal: Signal, *, ema_length: int, bar_minutes: int) -> Notific
 
 
 def startup(*, describe: str, session: str, reading: Reading | None) -> Notification:
-    note = Notification(level=Level.INFO, title="EMA/VWAP watcher online", description=describe)
+    note = Notification(level=Level.INFO, title="EMA/VWAP watcher online", description=describe,
+                        compact=True)
     note.add("Session", session, inline=False)
     if reading is not None:
         side = "above" if reading.ema > reading.vwap else "below" if reading.ema < reading.vwap else "on"
@@ -114,10 +125,10 @@ def startup(*, describe: str, session: str, reading: Reading | None) -> Notifica
 
 
 def warning(title: str, detail: str, *, ping: bool = False) -> Notification:
-    return Notification(
+    return Notification(compact=True,
         level=Level.CRITICAL if ping else Level.WARNING, title=title, description=detail, ping=ping
     )
 
 
 def recovered(title: str, detail: str = "") -> Notification:
-    return Notification(level=Level.INFO, title=title, description=detail)
+    return Notification(level=Level.INFO, title=title, description=detail, compact=True)
