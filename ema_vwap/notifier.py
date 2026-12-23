@@ -104,7 +104,10 @@ def signal_card(signal: Signal, *, ema_length: int, bar_minutes: int) -> Notific
     if signal.intrabar:
         when = f"intrabar, {bar_minutes}-min bar closes {_et(reading.bar_end, with_seconds=False)}"
     else:
-        when = f"on the {bar_minutes}-min bar close"
+        when = (
+            f"on the {bar_minutes}-min bar close "
+            f"({_et(reading.bar_end, with_seconds=False)})"
+        )
     note = Notification(
         level=Level.CALLS if signal.direction == "CALLS" else Level.PUTS,
         title=f"{signal.direction} — {signal.symbol}",

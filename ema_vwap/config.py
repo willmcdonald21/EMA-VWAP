@@ -37,7 +37,13 @@ class StrategyConfig(BaseModel):
     # Trading days of history loaded to warm the EMA up. It runs across days,
     # so a cold start would disagree with TradingView for the first ~45 bars.
     history_days: int = Field(default=3, ge=1, le=30)
-    # 0 = off. See CrossDetector for exactly what this suppresses.
+    # When a cross counts. "close": judged once per bar, on the completed bar,
+    # exactly as --replay and TradingView's ta.crossover mark it; the forming
+    # bar never fires. "intrabar": every update of the forming bar, the moment
+    # the live lines change sides -- faster, but it whipsaws while the EMA hugs
+    # VWAP (12 alerts in 8 minutes on 2026-12-23, against none on bar closes).
+    confirm_on: Literal["close", "intrabar"] = "close"
+    # Intrabar only; 0 = off. See CrossDetector for exactly what this suppresses.
     min_seconds_between_signals: float = Field(default=0, ge=0)
 
     @field_validator("symbol")

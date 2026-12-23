@@ -70,6 +70,8 @@ class Watcher:
         # run loop then drops the connection and builds a fresh subscription.
         self.feed_dead = asyncio.Event()
         self.dead_reason = ""
+        # Close mode: start of the newest completed bar already judged.
+        self.last_judged: datetime | None = None
         self._tasks: set[asyncio.Task] = set()
 
     # --- output -------------------------------------------------------------
@@ -129,6 +131,9 @@ class Watcher:
                 self.stale_reported = False
                 self.send(notifier.recovered("Bars flowing again"))
 
+        if self.strategy.confirm_on == "close":
+            return self._judge_completed_bars(bars, now)
+
         reading = self.reading(bars, now)
         if reading is None:
             return None
@@ -140,6 +145,55 @@ class Watcher:
             # right at the open, but only regular-hours crosses are signals.
             logger.info("cross outside regular hours ignored: %s", signal)
             return None
+        return self._fire(signal)
+
+    def _judge_completed_bars(self, bars: list[Bar], now: datetime) -> Signal | None:
+        """Close mode: feed each newly completed bar to the detector, once.
+
+        A bar is complete once its end time has passed, so the forming bar
+        never moves the detector. The first call only judges the newest
+        completed bar, which sets the side. Bars completed while the feed was
+        down are judged in order to keep the side right, but a cross on any
+        but the bar that just closed is too old to act on and is only logged.
+        """
+        minutes = self.strategy.bar_minutes
+        completed = [bar for bar in bars if bar.end(minutes) <= now]
+        if not completed:
+            return None
+        if self.last_judged is not None and completed[-1].start <= self.last_judged:
+            return None
+        readings = read_bars(
+            completed,
+            ema_length=self.strategy.ema_length,
+            bar_minutes=minutes,
+            vwap_source=self.strategy.vwap_source,
+            at=now,
+        )
+        if self.last_judged is None:
+            pending = readings[-1:]
+        else:
+            pending = [
+                r for r, bar in zip(readings, completed) if bar.start > self.last_judged
+            ]
+        self.last_judged = completed[-1].start
+
+        fired: Signal | None = None
+        for reading in pending:
+            if reading is None:
+                continue
+            signal = self.detector.update(reading, intrabar=False)
+            if signal is None:
+                continue
+            if not is_market_open(reading.bar_start):
+                logger.info("cross outside regular hours ignored: %s", signal)
+            elif (now - reading.bar_end).total_seconds() > minutes * 60:
+                logger.info("cross on an old bar (missed while down) not alerted: %s", signal)
+            else:
+                fired = self._fire(signal)
+        return fired
+
+    def _fire(self, signal: Signal) -> Signal:
+        reading = signal.reading
         logger.info(
             "SIGNAL %s %s price=%.2f ema=%.4f vwap=%.4f intrabar=%s",
             signal.direction, signal.symbol, reading.price, reading.ema, reading.vwap,

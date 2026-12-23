@@ -7,10 +7,10 @@ strategy:
   vwap_source: ohlc4        # VWAP source (O+H+L+C)/4, anchor = session, offset 0
   rth_only: true            # session starts 09:30 ET, like a TradingView chart with extended hours off
   history_days: 3           # days loaded to warm the EMA up (it runs across days)
-  # Signals are intrabar: they fire the moment the live EMA crosses the live
-  # VWAP. 0 = every cross is posted, whipsaw included. 10 holds back a
-  # cross back within 10s of the last signal; it still fires if it holds.
-  min_seconds_between_signals: 10
+  # close: a cross is judged once, on each completed bar (same as --replay and
+  # TradingView). intrabar: on every update of the forming bar, which whipsaws.
+  confirm_on: close
+  min_seconds_between_signals: 0   # intrabar only: hold a cross back within N s
 
 broker:
   host: 127.0.0.1

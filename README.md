@@ -28,22 +28,26 @@ EMA 9 and VWAP (Anchor Session, Source ohlc4). With extended hours on, set
 
 ## When a signal fires
 
-**Intrabar.** Every few seconds IBKR updates the bar being formed. The bot
-recomputes EMA and VWAP on each update and fires as soon as they change sides,
-without waiting for the bar to close.
+**On the bar close** (`strategy.confirm_on: close`, the default). Each 3-minute
+bar is judged once, as soon as it completes: if the EMA closed on the other side
+of VWAP from the previous bar, the card goes out a few seconds after the close.
+The bar still forming never counts, so the EMA hugging VWAP inside a bar is
+silent. This is exactly how `--replay` and TradingView's
+`ta.crossover`/`ta.crossunder` mark crosses, so live and replay agree.
 
 ```
 PUTS — SPY
-EMA(9) crossed below VWAP · intrabar, 3-min bar closes 10:42 ET
+EMA(9) crossed below VWAP · on the 3-min bar close (10:42 ET)
 Price      EMA        VWAP       Time
-601.18     601.22     601.25     10:40:35 ET
+601.18     601.22     601.25     10:42:04 ET
 ```
 
-- **Whipsaw is the price of intrabar.** If price wobbles across VWAP inside one
-  bar, you get CALLS then PUTS a few seconds apart. To damp it, set
-  `min_seconds_between_signals` (e.g. 60). A cross back within that window is
-  held rather than posted. It is posted once the window ends if it still holds,
-  and dropped if it went back. A real reversal is delayed, never lost.
+- **Why not intrabar?** `confirm_on: intrabar` fires on every update of the
+  forming bar, up to 3 minutes sooner, but whipsaws: on 2026-12-23 it posted 12
+  alerts in 8 minutes while the bar closes showed no cross at all.
+  `min_seconds_between_signals` damps it a little (intrabar only).
+- **A cross missed while the feed was down is not posted late.** It updates the
+  side quietly; only a cross on the bar that just closed alerts.
 - **Regular hours only** (09:30–16:00 ET, early closes respected).
 - **No signal at startup.** The first reading only records which side the EMA is
   on, so a restart mid-day doesn't announce an old cross.
@@ -92,8 +96,8 @@ cp .env.example .env      # SIGNALS_WEBHOOK_URL, CRITICAL_WEBHOOK_URL, optional 
 
 **Replay** is the way to check the math against TradingView. History has no
 intrabar data, so replay marks crosses on bar closes, the way TradingView's
-`ta.crossover`/`ta.crossunder` do. Live intrabar signals can come a bar earlier,
-or appear and reverse inside a bar.
+`ta.crossover`/`ta.crossunder` do. Live close mode judges the same way, so the
+day's alerts should match `--replay` for that day.
 
 ## Tests
 
