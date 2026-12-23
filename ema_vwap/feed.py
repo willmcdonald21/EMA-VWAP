@@ -11,6 +11,7 @@ Read-only: this module never places an order.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from datetime import date, datetime
 
@@ -23,7 +24,17 @@ logger = logging.getLogger("ema_vwap.feed")
 # IBKR error codes that mean "no data for you": missing subscription or no
 # historical-data permission. Without a subscription there are no bars, and
 # a signal bot with no bars says nothing, which looks like a quiet day.
-NO_DATA_CODES = {162, 354, 10167, 10168, 10197}
+NO_DATA_CODES = {162, 354, 10167, 10168}
+
+# Another session signed in as the same IBKR user (the phone app, TWS on a
+# laptop) has taken the market data: 165 "Trading TWS session is connected
+# from a different IP address", 10197 "No market data during competing live
+# session". Nothing is wrong with the subscription, so say what is.
+COMPETING_LOGIN_CODES = {165, 10197}
+
+# A reported problem is reported again only after this long, so a competing
+# login that lasts an hour is one card, but a second one later is not hidden.
+REPORT_AGAIN_SECONDS = 30 * 60
 
 # Codes meaning the keepUpToDate subscription is gone while the API connection
 # itself stays up: 10182 "Failed to request live updates (disconnected)" and
@@ -70,7 +81,8 @@ class BarFeed:
         self._ib = None
         self._contract = None
         self._subscription = None
-        self._reported_codes: set[int] = set()
+        self._reported_at: dict[str, float] = {}
+        self._clock = time.monotonic
 
     # --- connection ---------------------------------------------------------
 
@@ -130,15 +142,32 @@ class BarFeed:
         logger.warning("IB error %s (req %s): %s", errorCode, reqId, errorString)
         if errorCode in DEAD_SUBSCRIPTION_CODES and self._on_dead:
             self._on_dead(f"IBKR error {errorCode}: {errorString}")
-        if errorCode in NO_DATA_CODES and errorCode not in self._reported_codes:
-            self._reported_codes.add(errorCode)
-            if self._on_problem:
-                self._on_problem(
-                    "No market data",
-                    f"IBKR error {errorCode}: {errorString}\n"
-                    f"{self.strategy.symbol} bars need a US-stock real-time data subscription "
-                    "(OPRA covers options only).",
-                )
+        if errorCode in COMPETING_LOGIN_CODES:
+            self._report(
+                "competing-login",
+                "Another IBKR login is using your market data",
+                f"IBKR error {errorCode}: {errorString}\n"
+                "Someone is signed in as the Gateway's user elsewhere (phone app, TWS on a "
+                "laptop). Sign out there, or use your second username on that device. "
+                "Bars resume on their own once it does.",
+            )
+        elif errorCode in NO_DATA_CODES:
+            self._report(
+                f"no-data-{errorCode}",
+                "No market data",
+                f"IBKR error {errorCode}: {errorString}\n"
+                f"{self.strategy.symbol} bars need a US-stock real-time data subscription "
+                "(OPRA covers options only).",
+            )
+
+    def _report(self, key: str, title: str, detail: str) -> None:
+        now = self._clock()
+        last = self._reported_at.get(key)
+        if last is not None and now - last < REPORT_AGAIN_SECONDS:
+            return
+        self._reported_at[key] = now
+        if self._on_problem:
+            self._on_problem(title, detail)
 
     # --- bars ---------------------------------------------------------------
 

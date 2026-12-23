@@ -53,7 +53,8 @@ Signal cards go to the signals channel and nothing else does. To a separate
 critical channel (`CRITICAL_WEBHOOK_URL`, one-line cards) the bot posts when it starts (with the
 current side), when it stops, and
 when the feed has a problem: Gateway disconnected, no bars for 60s in market
-hours, or no market-data permission. A silent feed would look exactly like a day
+hours, no market-data permission, or another IBKR login taking the data (error
+165/10197: sign out of the phone app or laptop, or give it a second username). A silent feed would look exactly like a day
 with no crosses. With `OWNER_USER_ID` set, problems during market hours ping you.
 
 **It heals itself.** IBKR sometimes cancels the bar stream while the Gateway
