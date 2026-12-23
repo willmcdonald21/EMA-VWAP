@@ -4,6 +4,7 @@
     python -m ema_vwap.main --no-post           watch live, print signals only
     python -m ema_vwap.main --check             validate config, Gateway, data and webhook
     python -m ema_vwap.main --replay 2026-12-09 print that day's crosses on bar closes
+    python -m ema_vwap.main --evaluate          score recent bar-close alerts as scalps
 
 Signal only: nothing here can place an order.
 """
@@ -19,6 +20,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from ema_vwap import config as config_module
+from ema_vwap import evaluate as evaluate_module
 from ema_vwap import notifier
 from ema_vwap.config import Settings
 from ema_vwap.feed import BarFeed, FeedError
@@ -426,13 +428,78 @@ async def replay(settings: Settings, day: date, *, every_bar: bool) -> int:
     return 0
 
 
+def _money(value: float | None) -> str:
+    return "     -" if value is None else f"{value:+6.2f}"
+
+
+async def evaluate(settings: Settings, sessions: int) -> int:
+    """Score the bar-close alerts of the last `sessions` trading days."""
+    strategy = settings.strategy
+    feed = BarFeed(settings.broker, strategy)
+    try:
+        await feed.connect()
+        bars = await feed.recent_history(sessions)
+    except FeedError as exc:
+        print(f"feed FAILED: {exc}")
+        return 1
+    finally:
+        await feed.disconnect()
+
+    now = now_et()
+    bars = [bar for bar in bars if bar.end(strategy.bar_minutes) <= now]  # completed only
+    days = sorted({bar.start.date() for bar in bars})[-sessions:]
+    if not days:
+        print("no bars")
+        return 1
+    signals = [
+        s for s in crosses_at_close(
+            bars,
+            symbol=strategy.symbol,
+            ema_length=strategy.ema_length,
+            bar_minutes=strategy.bar_minutes,
+            vwap_source=strategy.vwap_source,
+        )
+        if s.reading.bar_start.date() >= days[0]
+    ]
+    results = evaluate_module.outcomes(bars, signals, bar_minutes=strategy.bar_minutes)
+    short_m = evaluate_module.horizon_bars(5, strategy.bar_minutes) * strategy.bar_minutes
+    long_m = evaluate_module.horizon_bars(15, strategy.bar_minutes) * strategy.bar_minutes
+
+    print(f"{strategy.describe()} · bar-close alerts · {days[0]} to {days[-1]} ({len(days)} days)")
+    print("moves in SPY $, signed in the alert's direction; entry = signal bar close")
+    print(f"{'date':10} {'bar':>5} {'alert':5} {'entry':>8} "
+          f"{f'+{short_m}m':>6} {f'+{long_m}m':>6} {'best':>6} {'worst':>6}")
+    for r in results:
+        b = r.signal.reading.bar_start
+        print(f"{b:%Y-%m-%d} {b:%H:%M} {r.signal.direction:5} {r.entry:8.2f} "
+              f"{_money(r.short)} {_money(r.long)} {_money(r.best)} {_money(r.worst)}")
+
+    s = evaluate_module.summarize(results, days=len(days))
+
+    def rate(right: int, n: int) -> str:
+        return f"{right}/{n} ({100 * right / n:.0f}%)" if n else "-"
+
+    print()
+    print(f"alerts: {s.alerts} over {s.days} days ({s.per_day:.1f}/day)")
+    print(f"right after {short_m} min:  {rate(s.short_right, s.short_n)}, avg {_money(s.short_avg)}")
+    print(f"right after {long_m} min: {rate(s.long_right, s.long_n)}, avg {_money(s.long_avg)}")
+    print(f"within {long_m} min: avg best {_money(s.best_avg)}, avg worst {_money(s.worst_avg)}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ema_vwap", description=__doc__.split("\n\n")[0])
     parser.add_argument("--config", default="config.yaml")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="validate setup and exit")
     mode.add_argument("--replay", metavar="YYYY-MM-DD", help="print a past day's crosses")
+    mode.add_argument(
+        "--evaluate", action="store_true", help="score recent bar-close alerts as 0DTE scalps"
+    )
     parser.add_argument("--bars", action="store_true", help="with --replay: print every bar")
+    parser.add_argument(
+        "--days", type=int, default=20, help="with --evaluate: trading days to score (default 20)"
+    )
     parser.add_argument("--no-post", action="store_true", help="print signals instead of posting")
     args = parser.parse_args(argv)
 
@@ -443,6 +510,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(check(settings))
     if args.replay:
         return asyncio.run(replay(settings, date.fromisoformat(args.replay), every_bar=args.bars))
+    if args.evaluate:
+        return asyncio.run(evaluate(settings, max(1, args.days)))
     try:
         asyncio.run(run(settings, post=not args.no_post))
     except KeyboardInterrupt:

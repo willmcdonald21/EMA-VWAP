@@ -224,3 +224,19 @@ class BarFeed:
         )
         bars = [to_bar(b) for b in (raw or [])]
         return [bar for bar in bars if bar.start.date() <= day]
+
+    async def recent_history(self, sessions: int) -> list[Bar]:
+        """Completed bars for the last `sessions` trading days, plus the
+        warm-up days the EMA needs, up to now. For --evaluate."""
+        ib = self._require()
+        raw = await ib.reqHistoricalDataAsync(
+            self._contract,
+            endDateTime="",
+            durationStr=f"{sessions + self.strategy.history_days} D",
+            barSizeSetting=self.strategy.ib_bar_size,
+            whatToShow="TRADES",
+            useRTH=self.strategy.rth_only,
+            formatDate=2,
+            keepUpToDate=False,
+        )
+        return [to_bar(b) for b in (raw or [])]

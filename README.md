@@ -90,6 +90,7 @@ cp .env.example .env      # SIGNALS_WEBHOOK_URL, CRITICAL_WEBHOOK_URL, optional 
 .venv/bin/python -m ema_vwap.main --check              # config, Gateway, bars, webhook (posts nothing)
 .venv/bin/python -m ema_vwap.main --replay 2026-12-09  # that day's crosses, judged on bar closes
 .venv/bin/python -m ema_vwap.main --replay 2026-12-09 --bars   # ...plus EMA/VWAP on every bar
+.venv/bin/python -m ema_vwap.main --evaluate --days 20  # score recent alerts as 0DTE scalps
 .venv/bin/python -m ema_vwap.main --no-post            # live, print instead of posting
 .venv/bin/python -m ema_vwap.main                      # live, post to Discord
 ```
@@ -98,6 +99,14 @@ cp .env.example .env      # SIGNALS_WEBHOOK_URL, CRITICAL_WEBHOOK_URL, optional 
 intrabar data, so replay marks crosses on bar closes, the way TradingView's
 `ta.crossover`/`ta.crossunder` do. Live close mode judges the same way, so the
 day's alerts should match `--replay` for that day.
+
+**Evaluate** scores the bar-close alerts of the last N trading days as 0DTE
+scalps. For each alert, entry is the signal bar's close. It prints the SPY move
+in the alert's direction 6 and 15 minutes later (2 and 5 bars; 3-min bars can't
+give exactly 5), and the best and worst move within 15 minutes, then a summary:
+alerts per day, % right, average move. Windows stop at the session close. It is
+read-only; while the live bot holds client 13, run it with a `--config` that
+sets another free client id.
 
 ## Tests
 
