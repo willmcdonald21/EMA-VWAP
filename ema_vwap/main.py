@@ -23,7 +23,7 @@ from ema_vwap import notifier
 from ema_vwap.config import Settings
 from ema_vwap.feed import BarFeed, FeedError
 from ema_vwap.indicators import Bar
-from ema_vwap.market_hours import describe, is_market_open, now_et
+from ema_vwap.market_hours import describe, is_market_open, now_et, session_for
 from ema_vwap.signals import CrossDetector, Signal, crosses_at_close, latest_reading, read_bars
 from ema_vwap.webhook import WebhookError, WebhookNotifier, redact
 
@@ -62,8 +62,14 @@ class Watcher:
         self.detector = CrossDetector(
             self.strategy.symbol, min_seconds_between=self.strategy.min_seconds_between_signals
         )
+        # Last live update of the forming bar, or the moment of the last
+        # subscribe: a stream that is dead from the start must still go stale.
         self.last_update: datetime | None = None
         self.stale_reported = False
+        # Set when the bar subscription is dead but the connection is up; the
+        # run loop then drops the connection and builds a fresh subscription.
+        self.feed_dead = asyncio.Event()
+        self.dead_reason = ""
         self._tasks: set[asyncio.Task] = set()
 
     # --- output -------------------------------------------------------------
@@ -99,12 +105,29 @@ class Watcher:
             at=at,
         )
 
-    def on_bars(self, bars: list[Bar], new_bar: bool = False) -> Signal | None:
+    def mark_dead(self, reason: str) -> None:
+        """The bar subscription has stopped delivering; resubscribe."""
+        if not self.feed_dead.is_set():
+            logger.warning("bar subscription is dead (%s); resubscribing", reason)
+        self.dead_reason = reason
+        self.feed_dead.set()
+
+    def subscribed(self) -> None:
+        """A fresh subscription is in place: staleness counts from now."""
+        self.last_update = now_et()
+        self.feed_dead.clear()
+        self.dead_reason = ""
+
+    def on_bars(self, bars: list[Bar], new_bar: bool = False, *, live: bool = True) -> Signal | None:
+        """`live` is False for the history returned by a (re)subscribe: it says
+        nothing about whether live updates are arriving, so it must not
+        announce that bars are flowing again."""
         now = now_et()
-        self.last_update = now
-        if self.stale_reported:
-            self.stale_reported = False
-            self.send(notifier.recovered("Bars flowing again"))
+        if live:
+            self.last_update = now
+            if self.stale_reported:
+                self.stale_reported = False
+                self.send(notifier.recovered("Bars flowing again"))
 
         reading = self.reading(bars, now)
         if reading is None:
@@ -129,23 +152,52 @@ class Watcher:
         )
         return signal
 
-    async def watch_staleness(self) -> None:
+    def check_staleness(self, now: datetime) -> None:
+        """No live update for `stale_seconds` in market hours: report it once,
+        and mark the subscription dead every time, so the run loop keeps
+        resubscribing until bars come back.
+
+        Counted from the later of the last update and today's open. The bot
+        reads regular-hours bars only, so nothing arrives before 09:30, and
+        counting from the previous evening would call a healthy feed dead the
+        moment the market opens."""
         limit = self.settings.feed.stale_seconds
+        if not is_market_open(now) or self.last_update is None:
+            return
+        since = self.last_update
+        session = session_for(now.date())
+        if session is not None and session.open_at > since:
+            since = session.open_at
+        if (now - since).total_seconds() <= limit:
+            return
+        if not self.stale_reported:
+            self.stale_reported = True
+            self.problem(
+                "Bars have stopped",
+                f"No {self.strategy.symbol} bar update for over {limit:.0f}s in market "
+                "hours. Resubscribing until they resume; no signals until then.",
+            )
+        self.mark_dead(f"no live bar update for over {limit:.0f}s")
+
+    async def watch_staleness(self) -> None:
         while True:
             await asyncio.sleep(5)
-            now = now_et()
-            if (
-                is_market_open(now)
-                and self.last_update is not None
-                and not self.stale_reported
-                and (now - self.last_update).total_seconds() > limit
-            ):
-                self.stale_reported = True
-                self.problem(
-                    "Bars have stopped",
-                    f"No {self.strategy.symbol} bar update for over {limit:.0f}s in market "
-                    "hours. No signals can fire until they resume.",
-                )
+            self.check_staleness(now_et())
+
+
+async def wait_first(*events: asyncio.Event) -> asyncio.Event:
+    """Wait until any of `events` is set; return the one that was."""
+    waiters = {asyncio.ensure_future(event.wait()): event for event in events}
+    try:
+        done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for waiter in waiters:
+            waiter.cancel()
+    return waiters[next(iter(done))]
+
+
+# `failing` value while the connection is dropped on purpose to resubscribe.
+RESUBSCRIBING = "resubscribing"
 
 
 async def run(settings: Settings, *, post: bool) -> None:
@@ -173,7 +225,9 @@ async def run(settings: Settings, *, post: bool) -> None:
             )
 
     watcher = Watcher(settings, signals, critical)
-    feed = BarFeed(settings.broker, settings.strategy, on_problem=watcher.problem)
+    feed = BarFeed(
+        settings.broker, settings.strategy, on_problem=watcher.problem, on_dead=watcher.mark_dead
+    )
     staleness = asyncio.create_task(watcher.watch_staleness())
     started = False
     failing: str | None = None
@@ -185,9 +239,10 @@ async def run(settings: Settings, *, post: bool) -> None:
                 disconnected = asyncio.Event()
                 feed.on_disconnect(disconnected.set)
                 bars = await feed.subscribe(watcher.on_bars)
+                watcher.subscribed()
                 # The first reading only sets the side. After a reconnect the
                 # side is already known, so a cross missed while down fires now.
-                watcher.on_bars(bars)
+                watcher.on_bars(bars, live=False)
                 if not started:
                     started = True
                     watcher.send(
@@ -197,15 +252,20 @@ async def run(settings: Settings, *, post: bool) -> None:
                             reading=watcher.reading(bars, now_et()),
                         )
                     )
-                elif failing is not None:
+                elif failing not in (None, RESUBSCRIBING):
+                    # A resubscribe after dead bars reports itself through
+                    # "Bars flowing again" once live updates actually arrive.
                     watcher.send(notifier.recovered("Feed reconnected"))
                 failing = None
-                await disconnected.wait()
-                failing = "disconnected"
-                watcher.problem(
-                    "Feed disconnected",
-                    "Lost the IB Gateway connection. No signals until it reconnects; retrying.",
-                )
+                if await wait_first(disconnected, watcher.feed_dead) is watcher.feed_dead:
+                    failing = RESUBSCRIBING
+                    logger.warning("dropping the connection to resubscribe: %s", watcher.dead_reason)
+                else:
+                    failing = "disconnected"
+                    watcher.problem(
+                        "Feed disconnected",
+                        "Lost the IB Gateway connection. No signals until it reconnects; retrying.",
+                    )
             except FeedError as exc:
                 logger.error("%s", exc)
                 if failing != str(exc):

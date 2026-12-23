@@ -56,6 +56,13 @@ when the feed has a problem: Gateway disconnected, no bars for 60s in market
 hours, or no market-data permission. A silent feed would look exactly like a day
 with no crosses. With `OWNER_USER_ID` set, problems during market hours ping you.
 
+**It heals itself.** IBKR sometimes cancels the bar stream while the Gateway
+connection stays up (error 10182, or 1101 "data lost"), for instance overnight
+or when another login takes the market data. The bot treats that, and any 60s
+without a bar update in market hours, as a dead subscription: it drops the
+connection and resubscribes every 30s until bars flow again. Staleness counts
+from 09:30, so the quiet pre-market is not a false alarm.
+
 ## Setup
 
 Runs next to IB Gateway, the same as options-scanner. It only reads bars.

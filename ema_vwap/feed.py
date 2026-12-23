@@ -25,6 +25,12 @@ logger = logging.getLogger("ema_vwap.feed")
 # a signal bot with no bars says nothing, which looks like a quiet day.
 NO_DATA_CODES = {162, 354, 10167, 10168, 10197}
 
+# Codes meaning the keepUpToDate subscription is gone while the API connection
+# itself stays up: 10182 "Failed to request live updates (disconnected)" and
+# 1101 "connectivity restored, data lost". Nothing resends the request, so
+# without a resubscribe the bot would stay connected and blind all day.
+DEAD_SUBSCRIPTION_CODES = {10182, 1101}
+
 # Routine connection chatter (data farm OK/connecting), not worth a warning.
 _INFO_CODES = {2104, 2106, 2107, 2108, 2158}
 
@@ -55,10 +61,12 @@ class BarFeed:
         strategy: StrategyConfig,
         *,
         on_problem: Callable[[str, str], None] | None = None,
+        on_dead: Callable[[str], None] | None = None,
     ):
         self.broker = broker
         self.strategy = strategy
         self._on_problem = on_problem
+        self._on_dead = on_dead
         self._ib = None
         self._contract = None
         self._subscription = None
@@ -120,6 +128,8 @@ class BarFeed:
             logger.debug("IB %s: %s", errorCode, errorString)
             return
         logger.warning("IB error %s (req %s): %s", errorCode, reqId, errorString)
+        if errorCode in DEAD_SUBSCRIPTION_CODES and self._on_dead:
+            self._on_dead(f"IBKR error {errorCode}: {errorString}")
         if errorCode in NO_DATA_CODES and errorCode not in self._reported_codes:
             self._reported_codes.add(errorCode)
             if self._on_problem:
